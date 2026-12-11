@@ -1,0 +1,23 @@
+{
+  "default_recipe_version": "rcp-2026.04-v1",
+  "fixed_point_scale": 1000000000000000,
+  "window_duration_ms": 3600000,
+  "default_slice_size": 8,
+  "learning_rate": 0.045,
+  "l2_lambda": 0.002,
+  "grad_clip_norm": 2.5,
+  "min_active_weight": 1e-9,
+  "sparger_safety": {
+    "min_bed_temp_c": 780.0,
+    "max_bed_temp_c": 1120.0,
+    "max_sparger_dp_kpa": 52.0,
+    "min_cl2_vel_mps": 0.08,
+    "max_cl2_gauge_kpa": 260.0,
+    "min_cl2_gauge_kpa": 18.0,
+    "thermocouple_jump_c": 115.0,
+    "blockage_damping_weight": 0.15,
+    "natural_rutile_min_grade_pct": 94.5,
+    "natural_rutile_max_conversion": 0.992,
+    "natural_rutile_min_coke_ratio": 0.175
+  }
+}

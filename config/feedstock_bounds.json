@@ -1,0 +1,53 @@
+{
+  "recipe_version": "rcp-2026.04-v1",
+  "sentinels": [-999.0, -9999.0, 999999.0],
+  "extreme_abs_ceiling": 1e30,
+  "extreme_abs_floor": 1e-30,
+  "zero_variance_eps": 1e-12,
+  "feature_order": [
+    "coke_rutile_ratio",
+    "cl2_gauge_kpa",
+    "bed_temp_c",
+    "o2_cl2_ratio",
+    "tio2_grade_pct",
+    "chlorine_vel_mps"
+  ],
+  "profiles": {
+    "coke_rutile_ratio": {
+      "mean": 0.245,
+      "std": 0.032,
+      "clip_z": 6.0,
+      "unit": "kg/kg"
+    },
+    "cl2_gauge_kpa": {
+      "mean": 118.0,
+      "std": 24.0,
+      "clip_z": 6.0,
+      "unit": "kPa"
+    },
+    "bed_temp_c": {
+      "mean": 965.0,
+      "std": 38.0,
+      "clip_z": 6.0,
+      "unit": "C"
+    },
+    "o2_cl2_ratio": {
+      "mean": 0.068,
+      "std": 0.015,
+      "clip_z": 6.0,
+      "unit": "mol/mol"
+    },
+    "tio2_grade_pct": {
+      "mean": 92.4,
+      "std": 2.1,
+      "clip_z": 6.0,
+      "unit": "pct"
+    },
+    "chlorine_vel_mps": {
+      "mean": 0.34,
+      "std": 0.065,
+      "clip_z": 6.0,
+      "unit": "m/s"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "18547:8080"
+    environment:
+      RUTILE_CHLOR_DB: "/data/rutile_chlor.sqlite3"
+      RUTILE_CHLOR_CONFIG_DIR: "/app/config"
+    volumes:
+      - chlor_state:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  chlor_state:

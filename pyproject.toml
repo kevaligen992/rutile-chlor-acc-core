@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rutile-chlor-acc"
+version = "0.1.0"
+description = "Batch-invariant micro-batch gradient accumulation and checkpointing for rutile fluidized-bed chlorination reactors"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
