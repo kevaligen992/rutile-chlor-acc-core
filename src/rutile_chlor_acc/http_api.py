@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .pipeline import ChlorinatorPipeline, PipelineConfig
-from .titania_repo.contracts import OptimisticLockConflict
+from .titania_repo.contracts import IdempotencyConflict, OptimisticLockConflict
 
 ROUTES_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL journal status"},
@@ -19,6 +19,8 @@ ROUTES_MANIFEST: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/chlorinator/checkpoints", "summary": "List persisted TiCl4 conversion checkpoints"},
     {"method": "POST", "path": "/chlorinator/shards/retract", "summary": "Retract a furnace shard and replay remaining shards"},
     {"method": "POST", "path": "/chlorinator/rules", "summary": "Update sparger blockage and natural-rutile safety rules"},
+    {"method": "GET", "path": "/chlorinator/shards", "summary": "Inspect shard ledger with frozen historical adjudications"},
+    {"method": "POST", "path": "/chlorinator/reconcile", "summary": "Read-only current-rule re-adjudication of historical shards"},
 )
 
 
@@ -85,6 +87,38 @@ class ChlorinatorRequestHandler(BaseHTTPRequestHandler):
                 items = self.server.pipeline.list_checkpoints(recipe_version=version, limit=limit)
             self._send_json(HTTPStatus.OK, {"checkpoints": items, "count": len(items)})
             return
+        if path == "/chlorinator/shards":
+            shard_id = query.get("shard_id", [None])[0]
+            with self.server.api_lock:
+                if shard_id:
+                    entry = self.server.pipeline.repository.get_ledger_entry(shard_id)
+                    if entry is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Shard not found: {shard_id}"})
+                        return
+                    payload = {
+                        "shard_id": entry.shard_id,
+                        "status": entry.status,
+                        "recipe_version": entry.recipe_version,
+                        "rule_revision": entry.rule_revision,
+                        "frozen_decisions": [d.as_dict() for d in entry.frozen_decisions],
+                    }
+                else:
+                    version = query.get("recipe_version", [None])[0]
+                    entries = self.server.pipeline.repository.list_ledger_entries(recipe_version=version)
+                    payload = {
+                        "shards": [
+                            {
+                                "shard_id": e.shard_id,
+                                "status": e.status,
+                                "recipe_version": e.recipe_version,
+                                "rule_revision": e.rule_revision,
+                            }
+                            for e in entries
+                        ],
+                        "count": len(entries),
+                    }
+            self._send_json(HTTPStatus.OK, payload)
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
 
     def do_POST(self) -> None:
@@ -117,6 +151,14 @@ class ChlorinatorRequestHandler(BaseHTTPRequestHandler):
                     "error": str(exc), "expected_revision": exc.expected_revision, "actual_revision": exc.actual_revision
                 })
                 return
+            except IdempotencyConflict as exc:
+                self._send_json(HTTPStatus.CONFLICT, {
+                    "error": str(exc),
+                    "error_type": "idempotency_conflict",
+                    "idempotency_key": exc.idempotency_key,
+                    "bound_shard_id": exc.stored_shard_id,
+                })
+                return
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
@@ -145,6 +187,20 @@ class ChlorinatorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid safety rule: {exc}"})
                 return
             self._send_json(HTTPStatus.OK, {"safety_rule": updated})
+            return
+
+        if path == "/chlorinator/reconcile":
+            shard_ids = body.get("shard_ids")
+            if shard_ids is not None and not isinstance(shard_ids, list):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'shard_ids' must be a JSON array"})
+                return
+            with self.server.api_lock:
+                report = self.server.pipeline.reconcile_historical_adjudications(
+                    shard_ids=[str(s) for s in shard_ids] if shard_ids else None,
+                    recipe_version=body.get("recipe_version"),
+                    only_committed=bool(body.get("only_committed", True)),
+                )
+            self._send_json(HTTPStatus.OK, report)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})

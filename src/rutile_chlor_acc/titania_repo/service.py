@@ -8,13 +8,13 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from rutile_chlor_acc.yield_advance.contracts import AdvanceReceipt, YieldModelState
 
 from .contracts import (
-    CommitReceipt, ConversionCheckpoint, OptimisticLockConflict,
-    ProcessVersionRecord, RetractReceipt, ShardLedgerEntry,
+    AdjudicationRecord, CommitReceipt, ConversionCheckpoint, IdempotencyConflict,
+    OptimisticLockConflict, ProcessVersionRecord, RetractReceipt, ShardLedgerEntry,
 )
 
 ReplayCallback = Callable[
@@ -38,9 +38,16 @@ _SCHEMA_SQL = (
     "shard_id TEXT UNIQUE NOT NULL, idempotency_key TEXT NOT NULL, recipe_version TEXT NOT NULL, "
     "base_checkpoint_id TEXT, committed_checkpoint_id TEXT NOT NULL, "
     "status TEXT NOT NULL CHECK(status IN ('COMMITTED', 'RETRACTED')), "
-    "shard_payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, retracted_at_ms INTEGER);"
+    "shard_payload_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, retracted_at_ms INTEGER, "
+    "rule_revision TEXT NOT NULL DEFAULT '', frozen_decisions_json TEXT NOT NULL DEFAULT '[]');"
     "CREATE TABLE IF NOT EXISTS safety_rules (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
     "rule_revision TEXT UNIQUE NOT NULL, rules_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);"
+)
+
+# Additive column migrations for databases created before per-shard rule freezing existed.
+_COLUMN_MIGRATIONS = (
+    ("shard_ledger", "rule_revision", "TEXT NOT NULL DEFAULT ''"),
+    ("shard_ledger", "frozen_decisions_json", "TEXT NOT NULL DEFAULT '[]'"),
 )
 
 
@@ -63,6 +70,41 @@ class TitaniaRepository:
             self._conn.execute("PRAGMA journal_mode = WAL;")
             self._conn.execute("PRAGMA synchronous = NORMAL;")
         self._conn.executescript(_SCHEMA_SQL)
+        self._run_column_migrations()
+
+    def _run_column_migrations(self) -> None:
+        """Apply additive, idempotent column migrations for older on-disk databases."""
+        existing = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(shard_ledger);").fetchall()
+        }
+        for table, column, decl in _COLUMN_MIGRATIONS:
+            if column not in existing:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl};")
+
+    @staticmethod
+    def _row_to_ledger_entry(row: sqlite3.Row) -> ShardLedgerEntry:
+        decisions = tuple(
+            AdjudicationRecord(
+                canonical_key=str(item["canonical_key"]),
+                furnace_id=str(item["furnace_id"]),
+                verdict=str(item["verdict"]),
+                weight=float(item["weight"]),
+                reasons=tuple(str(r) for r in item.get("reasons", [])),
+                rule_revision=str(item.get("rule_revision", "")),
+            )
+            for item in json.loads(row["frozen_decisions_json"])
+        )
+        return ShardLedgerEntry(
+            shard_id=str(row["shard_id"]), idempotency_key=str(row["idempotency_key"]),
+            recipe_version=str(row["recipe_version"]),
+            base_checkpoint_id=str(row["base_checkpoint_id"]) if row["base_checkpoint_id"] else None,
+            committed_checkpoint_id=str(row["committed_checkpoint_id"]),
+            status=str(row["status"]), shard_payload=json.loads(row["shard_payload_json"]),
+            created_at_ms=int(row["created_at_ms"]),
+            retracted_at_ms=int(row["retracted_at_ms"]) if row["retracted_at_ms"] else None,
+            rule_revision=str(row["rule_revision"]), frozen_decisions=decisions,
+        )
 
     def close(self) -> None:
         self._conn.close()
@@ -135,18 +177,32 @@ class TitaniaRepository:
     def commit_checkpoint_atomic(
         self, idempotency_key: str, shard_id: str, expected_revision: int,
         receipt: AdvanceReceipt, fold_digest: str, shard_payload: Optional[dict[str, Any]] = None,
+        rule_revision: str = "",
+        frozen_decisions: Optional[Sequence[AdjudicationRecord]] = None,
     ) -> CommitReceipt:
-        """Atomically persist a conversion checkpoint with idempotency and optimistic locking."""
+        """Atomically persist a conversion checkpoint with idempotency and optimistic locking.
+
+        The idempotency key is permanently bound to the request's payload digest. Reusing the
+        same key with corrected (different) feed content raises IdempotencyConflict instead of
+        handing back a success receipt.
+        """
         model = receipt.updated_model
         payload_json = json.dumps(shard_payload or {}, sort_keys=True)
         payload_digest = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()[:24]
+        decisions_json = json.dumps(
+            [item.as_dict() for item in (frozen_decisions or ())], sort_keys=True
+        )
         now = _now_ms()
         self._conn.execute("BEGIN IMMEDIATE;")
         try:
             existing = self._conn.execute(
-                "SELECT shard_id, checkpoint_id FROM commit_receipts WHERE idempotency_key = ?", (idempotency_key,)
+                "SELECT shard_id, checkpoint_id, payload_digest FROM commit_receipts WHERE idempotency_key = ?",
+                (idempotency_key,),
             ).fetchone()
             if existing is not None:
+                if str(existing["payload_digest"]) != payload_digest:
+                    self._conn.execute("ROLLBACK;")
+                    raise IdempotencyConflict(idempotency_key, str(existing["shard_id"]))
                 ckpt = self.get_checkpoint(str(existing["checkpoint_id"]))
                 self._conn.execute("COMMIT;")
                 assert ckpt is not None
@@ -170,13 +226,15 @@ class TitaniaRepository:
             )
             self._conn.execute(
                 "INSERT INTO shard_ledger(shard_id, idempotency_key, recipe_version, base_checkpoint_id, "
-                "committed_checkpoint_id, status, shard_payload_json, created_at_ms, retracted_at_ms) "
-                "VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?, NULL)",
-                (shard_id, idempotency_key, model.recipe_version, base_id, ckpt_id, payload_json, now),
+                "committed_checkpoint_id, status, shard_payload_json, created_at_ms, retracted_at_ms, "
+                "rule_revision, frozen_decisions_json) "
+                "VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?, NULL, ?, ?)",
+                (shard_id, idempotency_key, model.recipe_version, base_id, ckpt_id,
+                 payload_json, now, rule_revision, decisions_json),
             )
             self._conn.execute("COMMIT;")
             return CommitReceipt(idempotency_key, shard_id, ckpt, False)
-        except OptimisticLockConflict:
+        except (OptimisticLockConflict, IdempotencyConflict):
             raise
         except Exception:
             if self._conn.in_transaction:
@@ -200,7 +258,9 @@ class TitaniaRepository:
                 latest = self.latest_checkpoint(version)
                 self._conn.execute("COMMIT;")
                 assert latest is not None
-                return RetractReceipt(shard_id, version, True, (), latest)
+                return RetractReceipt(
+                    shard_id, version, True, (), latest, rule_revision=str(row["rule_revision"])
+                )
 
             self._conn.execute(
                 "UPDATE shard_ledger SET status = 'RETRACTED', retracted_at_ms = ? WHERE shard_id = ?", (now, shard_id)
@@ -209,15 +269,7 @@ class TitaniaRepository:
                 "SELECT * FROM shard_ledger WHERE recipe_version = ? AND seq > ? AND status = 'COMMITTED' ORDER BY seq ASC",
                 (version, int(row["seq"])),
             ).fetchall()
-            sub_entries = [
-                ShardLedgerEntry(
-                    str(r["shard_id"]), str(r["idempotency_key"]), str(r["recipe_version"]),
-                    str(r["base_checkpoint_id"]) if r["base_checkpoint_id"] else None,
-                    str(r["committed_checkpoint_id"]), str(r["status"]), json.loads(r["shard_payload_json"]),
-                    int(r["created_at_ms"]), int(r["retracted_at_ms"]) if r["retracted_at_ms"] else None,
-                )
-                for r in sub_rows
-            ]
+            sub_entries = [self._row_to_ledger_entry(r) for r in sub_rows]
 
             base_ckpt = self.get_checkpoint(str(row["base_checkpoint_id"])) if row["base_checkpoint_id"] else None
             latest = self.latest_checkpoint(version)
@@ -238,7 +290,10 @@ class TitaniaRepository:
                 model, next_rev, active_cnt, total_w, mean_loss, fold_digest, now,
             )
             self._conn.execute("COMMIT;")
-            return RetractReceipt(shard_id, version, False, tuple(e.shard_id for e in sub_entries), ckpt)
+            return RetractReceipt(
+                shard_id, version, False, tuple(e.shard_id for e in sub_entries), ckpt,
+                rule_revision=str(row["rule_revision"]),
+            )
         except Exception:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK;")
@@ -261,3 +316,31 @@ class TitaniaRepository:
     def load_latest_safety_rule(self) -> Optional[dict[str, Any]]:
         row = self._conn.execute("SELECT rules_json FROM safety_rules ORDER BY seq DESC LIMIT 1").fetchone()
         return json.loads(row["rules_json"]) if row is not None else None
+
+    def load_safety_rule(self, rule_revision: str) -> Optional[dict[str, Any]]:
+        """Return the exact rule payload stored under a revision, so historical verdicts are reproducible."""
+        row = self._conn.execute(
+            "SELECT rules_json FROM safety_rules WHERE rule_revision = ?", (rule_revision,)
+        ).fetchone()
+        return json.loads(row["rules_json"]) if row is not None else None
+
+    def get_ledger_entry(self, shard_id: str) -> Optional[ShardLedgerEntry]:
+        row = self._conn.execute("SELECT * FROM shard_ledger WHERE shard_id = ?", (shard_id,)).fetchone()
+        return self._row_to_ledger_entry(row) if row is not None else None
+
+    def list_ledger_entries(
+        self, recipe_version: Optional[str] = None, include_retracted: bool = True
+    ) -> list[ShardLedgerEntry]:
+        """List shard ledger entries in commit order; supports bounded, scoped reconciliation."""
+        sql = "SELECT * FROM shard_ledger"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if recipe_version:
+            clauses.append("recipe_version = ?")
+            params.append(recipe_version)
+        if not include_retracted:
+            clauses.append("status = 'COMMITTED'")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY seq ASC"
+        return [self._row_to_ledger_entry(r) for r in self._conn.execute(sql, tuple(params)).fetchall()]

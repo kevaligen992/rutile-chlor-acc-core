@@ -10,7 +10,8 @@
 2. **空仓与填充槽位零污染**：所有 `is_padded=True`、矿粉/石油焦投料量为零或目标值缺失的槽位被显式掩码，不进入有效样本数、权重分母、统计矩与梯度累加。
 3. **数值稳定性**：缺失哨兵（`-999.0`/`-9999.0`/`NaN`/`Inf`）在归一化前被隔离；`1e120` 与 `1e-120` 极端尺度采用二进制指数平移（`frexp`/`ldexp`）缩放与范数计算，避免溢出或下溢归零；零方差列安全跳过除法。
 4. **物理安全与长尾区分**：氯气分布板严重堵塞、热偶跳变飞点、床温越界与流化失稳分片被降权或硬隔离，而高品位天然金红石（$\text{TiO}_2 \ge 94.5\%$）带来的高转化率、低焦矿比合法长尾工况则保持满权重保留。
-5. **事务一致性**：检查点落盘基于 SQLite WAL 事务，提供幂等提交回执、乐观锁修订号校验与迟到分片撤回重放机制。
+5. **事务一致性**：检查点落盘基于 SQLite WAL 事务，提供幂等提交回执（含负载指纹绑定）、乐观锁修订号校验与迟到分片撤回重放机制。
+6. **撤回同口径与判定可追溯**：每个分片提交时冻结其 `rule_revision` 与逐釜判定留痕；撤回重放按各分片冻结规则还原权重，使撤回结果与"从未接收故障分片"同口径，且规则换版不污染无关炉次。历史判定只读可查，当前规则的补判仅经只读对账输出，绝不回写旧账。
 
 ## 2. 模块依赖拓扑（严格 DAG）
 
@@ -53,9 +54,15 @@ coke_normalize (版本化归一化 / 哨兵隔离 / 极端尺度与零方差防�
 
 `titania_repo` 在文件型数据库启用 `PRAGMA journal_mode=WAL` 与 `foreign_keys=ON`，所有写操作均在 `BEGIN IMMEDIATE` 事务中执行：
 
-- **幂等键校验**：重复提交同一 `idempotency_key` 直接返回首次落盘的 `ConversionCheckpoint`，不重复推进步数。
+- **幂等键校验（负载指纹绑定）**：`commit_receipts` 记录每个 `idempotency_key` 首次提交的 `payload_digest`。同 key 同负载直接返回首次 `ConversionCheckpoint`，不重复推进步数；同 key 但负载摘要不同则抛 `IdempotencyConflict` 并回滚，杜绝修正进料后复用原请求号骗取成功回执。
 - **乐观锁冲突**：写入前比对当前最新 `revision` 与请求中的 `expected_revision`，不一致即回滚并抛出 `OptimisticLockConflict`（HTTP 409）。
-- **分片撤回重放**：撤回指定 `shard_id` 时，将该分片标记为 `RETRACTED`，定位其提交前的基础检查点，并按原提交顺序重新推演后续仍处于 `COMMITTED` 状态的分片，生成新的回滚检查点版本。
+- **规则冻结与判定留痕**：`shard_ledger` 在提交时写入 `rule_revision` 与 `frozen_decisions_json`（逐釜 `verdict/weight/reasons`）。安全规则表 `safety_rules` 按 `rule_revision` 保留全部历史版本，支持按版本精确还原。
+- **分片撤回重放（同口径）**：撤回指定 `shard_id` 时，将该分片标记为 `RETRACTED`，定位其提交前基础检查点，按原提交顺序重放后续仍为 `COMMITTED` 的分片。重放权重取自各分片**冻结判定**（旧分片无留痕时按其冻结 `rule_revision` 还原规则再判），不使用当前最新规则，因此规则换版后的撤回不会改变无关炉次。回滚检查点的 `fold_digest` 由该配方版本下全部存活分片的定点矩合并得到，等价于对存活数据的单遍折叠，与故障分片位置及重放分块无关。重放成本上界为撤回首分片时的全台账重放，不引入额外的全量扫描级别。
+- **老库平滑迁移**：对升级前已存在的 SQLite 文件，启动时以幂等 `ALTER TABLE ADD COLUMN` 补齐 `rule_revision`、`frozen_decisions_json` 两列，历史行以空留痕兼容（重放走规则版本还原路径）。
+
+### 3.4 只读历史重判对账
+
+`reconcile_historical_adjudications` 在不触碰 `shard_ledger` 与检查点序列的前提下，用当前 `ReactorSafetyRule` 对指定范围（显式 `shard_ids` 或按 `recipe_version` 的台账扫描）重新裁决，并与冻结判定逐条比对。纳入与否由系统按确定性规则裁定：仅 `verdict` 或 `weight` 发生变化的规范键标记 `included=true` 并计入 `newly_caught`，其余计入 `unchanged`。该路径只产出 `ReconciliationReport`，使新规能补判历史漏检，同时保证旧账始终可查回当时判定。
 
 ## 4. 第二阶段演进路线图
 

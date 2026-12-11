@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from rutile_chlor_acc.titania_repo.contracts import OptimisticLockConflict
+from rutile_chlor_acc.titania_repo.contracts import IdempotencyConflict, OptimisticLockConflict
 from rutile_chlor_acc.titania_repo.service import TitaniaRepository
 from rutile_chlor_acc.yield_advance.contracts import AdvanceReceipt
 from rutile_chlor_acc.yield_advance.service import build_initial_model
@@ -63,6 +63,51 @@ class TestTitaniaRepo(unittest.TestCase):
             self.assertTrue(replay.idempotent_replay)
             self.assertEqual(first.checkpoint.checkpoint_id, replay.checkpoint.checkpoint_id)
             self.assertEqual(len(repo.list_checkpoints("rcp-v1")), 1)
+        finally:
+            repo.close()
+
+    def test_same_idempotency_key_with_different_payload_raises_conflict(self) -> None:
+        repo = TitaniaRepository(":memory:")
+        try:
+            r1 = _fake_receipt("rcp-v1", step=1, bias=0.916, weight_0=0.02)
+            repo.commit_checkpoint_atomic("idem-bound", "shard-001", 0, r1, "fold-a", {"k": 1})
+            with self.assertRaises(IdempotencyConflict) as ctx:
+                repo.commit_checkpoint_atomic("idem-bound", "shard-001", 0, r1, "fold-a", {"k": 2})
+            self.assertEqual(ctx.exception.stored_shard_id, "shard-001")
+            # Only the original checkpoint exists; the conflicting retry wrote nothing.
+            self.assertEqual(len(repo.list_checkpoints("rcp-v1")), 1)
+        finally:
+            repo.close()
+
+    def test_commit_freezes_rule_revision_and_decisions_in_ledger(self) -> None:
+        repo = TitaniaRepository(":memory:")
+        try:
+            from rutile_chlor_acc.titania_repo.contracts import AdjudicationRecord
+
+            r1 = _fake_receipt("rcp-v1", step=1, bias=0.916, weight_0=0.02)
+            frozen = (
+                AdjudicationRecord("CLF-01|C|00001|00000001", "CLF-01", "blocked_fault", 0.0,
+                                   ("sparger_severe_blockage",), "rule-v1"),
+            )
+            repo.commit_checkpoint_atomic(
+                "idem-frz", "shard-frz", 0, r1, "fold-a", {"k": 1},
+                rule_revision="rule-v1", frozen_decisions=frozen,
+            )
+            entry = repo.get_ledger_entry("shard-frz")
+            assert entry is not None
+            self.assertEqual(entry.rule_revision, "rule-v1")
+            self.assertEqual(entry.frozen_decisions[0].verdict, "blocked_fault")
+            self.assertEqual(entry.frozen_decisions[0].rule_revision, "rule-v1")
+        finally:
+            repo.close()
+
+    def test_load_safety_rule_by_revision_reproduces_historical_payload(self) -> None:
+        repo = TitaniaRepository(":memory:")
+        try:
+            repo.save_safety_rule("rule-v1", {"max_sparger_dp_kpa": 52.0})
+            repo.save_safety_rule("rule-v2", {"max_sparger_dp_kpa": 46.0})
+            self.assertEqual(repo.load_safety_rule("rule-v1"), {"max_sparger_dp_kpa": 52.0})
+            self.assertIsNone(repo.load_safety_rule("rule-missing"))
         finally:
             repo.close()
 

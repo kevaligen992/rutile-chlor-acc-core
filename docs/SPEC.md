@@ -50,8 +50,31 @@
 | `GET` | `/chlorinator/checkpoints` | `?recipe_version=...&limit=50` | `200` / `400` |
 | `POST` | `/chlorinator/shards/retract` | `{shard_id}` | `200` / `400` / `404` |
 | `POST` | `/chlorinator/rules` | 安全边界局部覆写 JSON（含可选 `rule_revision`） | `200` / `400` |
+| `GET` | `/chlorinator/shards` | `?shard_id=...` 查单分片留痕；无参数按提交顺序列台账（可选 `?recipe_version=...`） | `200` / `404` |
+| `POST` | `/chlorinator/reconcile` | `{shard_ids?, recipe_version?, only_committed?}` 只读历史重判 | `200` / `400` |
 
 错误响应统一返回 `{"error": "..."}`；乐观锁冲突（`409`）额外返回 `expected_revision` 与 `actual_revision`。
+
+### 2.1 幂等键与负载指纹绑定
+
+`idempotency_key` 在首次提交时与该请求体的 SHA-256 负载摘要（`payload_digest`）永久绑定：
+
+- 相同 key + 相同负载：返回首部落盘检查点，`idempotent_replay=true`，不重复推进步数；
+- 相同 key + **不同负载**（例如修正进料后复用原请求号重试）：回滚事务并抛出 `IdempotencyConflict`，HTTP `409`，响应含 `error_type="idempotency_conflict"` 与 `bound_shard_id`，不写入新检查点。原请求号无法借换内容取得成功回执。
+
+### 2.2 分片规则冻结与撤回同口径
+
+每个分片提交时在 `shard_ledger` 冻结两项不可变证据：`rule_revision`（提交时刻安全规则版本）与 `frozen_decisions_json`（逐釜规范键的 `verdict/weight/reasons/rule_revision` 判定留痕）。
+
+- 撤回分片重放后续分片时，一律使用各分片**冻结的规则版本与判定权重**，而非当前最新规则；因此压差规则换版后再撤回，无关炉次的权重与转化率结果保持其提交当时的口径不变。
+- 撤回后的模型权重、偏置、有效样本数、总权重与 fold 摘要，与"该故障分片从未被接收、其余分片按原顺序提交"的同口径结果逐位一致，且与故障分片在台账中的位置无关。
+- 回滚检查点的 `fold_digest` 覆盖该配方版本下**全部仍处于 `COMMITTED` 的存活分片**的合并定点矩，不随重放分块方式变化。
+- 重放工作量不超过"撤回首分片"这一现有最坏批量撤回情形，耗时与峰值内存维持在现有批量撤回上限内。
+
+### 2.3 历史判定留痕与只读重判对账
+
+- `GET /chlorinator/shards?shard_id=...` 可随时查回任一分片提交当时的规则版本与逐釜判定（旧账可查当时判定），规则热更新不修改历史留痕。
+- `POST /chlorinator/reconcile` 用**当前规则**对历史分片做只读重判，绝不改写旧台账。系统裁定纳入范围：仅当某规范键的当前判定与冻结判定不同（`verdict` 或 `weight` 变化）时，该条才标记 `included=true` 计入 `included_decisions` 与 `newly_caught`；未变化的计入 `unchanged`。返回 `current_rule_revision`、`scope_shard_ids`、`evaluated/newly_caught/unchanged`。新规可借此补判历史漏检，但补判结果只进对账报表，不回写模型检查点。
 
 ## 3. CLI 子命令规范
 

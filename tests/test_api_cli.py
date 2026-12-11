@@ -154,6 +154,55 @@ class TestApiAndCli(unittest.TestCase):
         self.assertEqual(body["safety_rule"]["rule_revision"], "rule-hot-2")
         self.assertAlmostEqual(body["safety_rule"]["max_sparger_dp_kpa"], 46.5)
 
+    def test_corrected_payload_under_same_idempotency_key_returns_conflict(self) -> None:
+        payload = {
+            "idempotency_key": "idem-rebind",
+            "shard_id": "rebind-shard",
+            "charges": _sample_payload_charges(6, start_seq=1),
+        }
+        code_first, _ = self._request_json("POST", "/chlorinator/charges/align", payload)
+        self.assertEqual(code_first, 200)
+
+        changed = json.loads(json.dumps(payload))
+        changed["charges"][0]["bed_temp_c"] = 900.0
+        code_err, err_body = self._request_json("POST", "/chlorinator/charges/align", changed)
+        self.assertEqual(code_err, 409)
+        self.assertEqual(err_body["error_type"], "idempotency_conflict")
+        self.assertEqual(err_body["bound_shard_id"], "rebind-shard")
+
+    def test_shard_ledger_and_reconcile_routes_expose_frozen_and_current_verdicts(self) -> None:
+        align = {
+            "idempotency_key": "ledger-k",
+            "shard_id": "ledger-shard",
+            "charges": _sample_payload_charges(10, start_seq=1),
+        }
+        self.assertEqual(self._request_json("POST", "/chlorinator/charges/align", align)[0], 200)
+
+        code_ledger, ledger = self._request_json("GET", "/chlorinator/shards?shard_id=ledger-shard")
+        self.assertEqual(code_ledger, 200)
+        self.assertEqual(ledger["rule_revision"], "rule-v1")
+        self.assertTrue(ledger["frozen_decisions"])
+
+        code_list, listing = self._request_json("GET", "/chlorinator/shards")
+        self.assertEqual(code_list, 200)
+        self.assertGreaterEqual(listing["count"], 1)
+
+        code_missing, missing = self._request_json("GET", "/chlorinator/shards?shard_id=nope")
+        self.assertEqual(code_missing, 404)
+        self.assertIn("error", missing)
+
+        self._request_json(
+            "POST", "/chlorinator/rules",
+            {"max_sparger_dp_kpa": 22.0, "rule_revision": "rule-hot-3"},
+        )
+        code_rec, report = self._request_json(
+            "POST", "/chlorinator/reconcile", {"shard_ids": ["ledger-shard"]}
+        )
+        self.assertEqual(code_rec, 200)
+        self.assertEqual(report["current_rule_revision"], "rule-hot-3")
+        self.assertEqual(report["scope_shard_ids"], ["ledger-shard"])
+        self.assertGreaterEqual(report["newly_caught"], 1)
+
     def test_cli_demo_and_fault_replay_return_zero_and_valid_json(self) -> None:
         buf_demo = io.StringIO()
         with redirect_stdout(buf_demo):

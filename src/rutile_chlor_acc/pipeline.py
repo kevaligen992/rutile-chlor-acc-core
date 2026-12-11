@@ -7,19 +7,24 @@ import os
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
 from .chlor_charge.contracts import ChlorinatorCharge, WindowPolicy
 from .chlor_charge.service import ingest_charge_batch, parse_charge_dict, slice_canonical_microbatches
-from .coke_normalize.contracts import NormalizationSchema
+from .coke_normalize.contracts import NormalizationSchema, NormalizedCharge
 from .coke_normalize.service import load_schema_from_file, normalize_slot_batch
 from .conv_bench.service import audit_conversion_residuals, verify_five_mode_parity
 from .reactor_fold.service import fold_normalized_charges, merge_shard_states
-from .sparger_watch.contracts import ReactorSafetyRule
+
+if TYPE_CHECKING:
+    from .reactor_fold.contracts import ShardMomentState
+from .sparger_watch.contracts import ReactorSafetyRule, WatchDecision
 from .sparger_watch.service import (
     evaluate_charge_batch, load_safety_rule_from_file, merge_rule_patch, weights_map_from_report,
 )
-from .titania_repo.contracts import ConversionCheckpoint, ShardLedgerEntry
+from .titania_repo.contracts import (
+    AdjudicationRecord, ConversionCheckpoint, ReconciliationDecision, ReconciliationReport, ShardLedgerEntry,
+)
 from .titania_repo.service import TitaniaRepository
 from .yield_advance.contracts import AdvanceConfig, YieldModelState
 from .yield_advance.service import (
@@ -64,11 +69,39 @@ class ChlorinatorPipeline:
         self._safety_rule: ReactorSafetyRule = load_safety_rule_from_file(rules_file)
         self._repo = TitaniaRepository(self._cfg.db_path)
         self._repo.register_process_version(self._schema.recipe_version, self._schema.as_dict(), notes="Loaded from config")
+        # Cache of immutable rule revisions keyed by rule_revision; lets replay reconstruct
+        # the exact rule that was active when each historical shard was committed.
+        self._rule_cache: dict[str, ReactorSafetyRule] = {self._safety_rule.rule_revision: self._safety_rule}
         persisted = self._repo.load_latest_safety_rule()
         if persisted is not None:
             self._safety_rule = merge_rule_patch(self._safety_rule, persisted)
+            self._rule_cache[self._safety_rule.rule_revision] = self._safety_rule
         else:
             self._repo.save_safety_rule(self._safety_rule.rule_revision, self._safety_rule.as_dict())
+
+    def _rule_for_revision(self, rule_revision: str) -> ReactorSafetyRule:
+        """Resolve the exact safety rule frozen on a shard, falling back to current rule for legacy rows."""
+        if not rule_revision:
+            return self._safety_rule
+        cached = self._rule_cache.get(rule_revision)
+        if cached is not None:
+            return cached
+        stored = self._repo.load_safety_rule(rule_revision)
+        if stored is None:
+            return self._safety_rule
+        rule = merge_rule_patch(ReactorSafetyRule(), stored, next_revision=rule_revision)
+        self._rule_cache[rule_revision] = rule
+        return rule
+
+    @staticmethod
+    def _freeze_decisions(health_decisions: Sequence[WatchDecision], rule_revision: str) -> tuple[AdjudicationRecord, ...]:
+        return tuple(
+            AdjudicationRecord(
+                canonical_key=d.canonical_key, furnace_id=d.furnace_id, verdict=d.verdict,
+                weight=d.weight, reasons=d.reasons, rule_revision=rule_revision,
+            )
+            for d in health_decisions
+        )
 
     def close(self) -> None:
         self._repo.close()
@@ -151,6 +184,8 @@ class ChlorinatorPipeline:
                 "window_end_ms": policy.window_end_ms,
                 "slice_size": eff_slice,
             },
+            rule_revision=self._safety_rule.rule_revision,
+            frozen_decisions=self._freeze_decisions(health.decisions, self._safety_rule.rule_revision),
         )
         response: dict[str, Any] = {
             "idempotency_key": commit.idempotency_key,
@@ -171,6 +206,29 @@ class ChlorinatorPipeline:
             response["five_mode_parity"] = parity.as_dict()
         return response
 
+    def _weights_for_replay(
+        self, entry: ShardLedgerEntry, normalized: Sequence[NormalizedCharge]
+    ) -> dict[str, float]:
+        """Reconstruct each shard's weights under the rule frozen at its commit time.
+
+        Frozen per-charge decisions are authoritative; they make the replay invariant to later
+        rule revisions, so retracting a faulty shard reproduces the state as if that shard had
+        never been received. Legacy rows without frozen decisions are re-adjudicated under the
+        shard's stored rule_revision (or the current rule as a last resort).
+        """
+        if entry.frozen_decisions:
+            return {d.canonical_key: d.weight for d in entry.frozen_decisions}
+        rule = self._rule_for_revision(entry.rule_revision)
+        return weights_map_from_report(evaluate_charge_batch(normalized, rule))
+
+    def _fold_entry(self, entry: ShardLedgerEntry, version: str) -> ShardMomentState:
+        payload = entry.shard_payload
+        parsed = [parse_charge_dict(item, version) for item in payload.get("charges", [])]
+        policy = self._infer_window_policy(parsed, payload.get("window_start_ms"), payload.get("window_end_ms"))
+        normalized, _ = normalize_slot_batch(ingest_charge_batch(parsed, policy)[0], self._schema)
+        wmap = self._weights_for_replay(entry, normalized)
+        return fold_normalized_charges(normalized, "replay-shard", version, wmap)
+
     def _replay_shards(
         self, base_ckpt: Optional[ConversionCheckpoint], subsequent: list[ShardLedgerEntry]
     ) -> tuple[YieldModelState, int, float, float, str]:
@@ -179,24 +237,98 @@ class ChlorinatorPipeline:
         active_cnt = base_ckpt.active_count if base_ckpt else 0
         total_w = base_ckpt.total_weight if base_ckpt else 0.0
         mean_loss = base_ckpt.mean_loss if base_ckpt else 0.0
-        fold_digest = base_ckpt.fold_digest if base_ckpt else "genesis"
 
         for entry in subsequent:
             payload = entry.shard_payload
             parsed = [parse_charge_dict(item, version) for item in payload.get("charges", [])]
             policy = self._infer_window_policy(parsed, payload.get("window_start_ms"), payload.get("window_end_ms"))
             normalized, _ = normalize_slot_batch(ingest_charge_batch(parsed, policy)[0], self._schema)
-            wmap = weights_map_from_report(evaluate_charge_batch(normalized, self._safety_rule))
-            folded = fold_normalized_charges(normalized, entry.shard_id, model.recipe_version, wmap)
+            wmap = self._weights_for_replay(entry, normalized)
             rec = apply_grad_buffer(model, accumulate_microbatch_grads(model, normalized, None, wmap), self._advance_cfg)
-            model, active_cnt, total_w, mean_loss, fold_digest = (
-                rec.updated_model, rec.active_count, rec.total_weight, rec.mean_loss, folded.state_digest
-            )
+            model = rec.updated_model
+            active_cnt, total_w, mean_loss = rec.active_count, rec.total_weight, rec.mean_loss
+
+        # The rollback fold digest must cover EVERY surviving committed shard, including those
+        # already absorbed into the base checkpoint. Re-fold the full surviving ledger under each
+        # shard's frozen rule. Total work stays within the worst-case batch-retraction envelope
+        # (retracting the earliest shard already replays the whole ledger).
+        surviving = self._repo.list_ledger_entries(recipe_version=version, include_retracted=False)
+        fold_states = [self._fold_entry(entry, version) for entry in surviving]
+        fold_digest = (
+            merge_shard_states(fold_states).merged_state.state_digest if fold_states
+            else (base_ckpt.fold_digest if base_ckpt is not None else "genesis")
+        )
         return model, active_cnt, total_w, mean_loss, fold_digest
 
     def retract_shard(self, shard_id: str) -> dict[str, Any]:
         """Retract a late or faulty furnace shard and replay remaining committed shards."""
         return self._repo.retract_shard_atomic(shard_id, replay_callback=self._replay_shards).as_dict()
+
+    def reconcile_historical_adjudications(
+        self,
+        shard_ids: Optional[Sequence[str]] = None,
+        recipe_version: Optional[str] = None,
+        only_committed: bool = True,
+    ) -> dict[str, Any]:
+        """Read-only re-adjudication of historical shards under the *current* rule.
+
+        The old ledger is never mutated: frozen verdicts stay queryable as they were decided at
+        commit time. The system adjudicates inclusion — only active charges whose current-rule
+        verdict differs from the frozen one are marked as newly included decisions.
+        """
+        current_rule = self._safety_rule
+        if shard_ids:
+            entries = [entry for sid in shard_ids if (entry := self._repo.get_ledger_entry(sid)) is not None]
+        else:
+            entries = self._repo.list_ledger_entries(
+                recipe_version=recipe_version, include_retracted=not only_committed
+            )
+
+        decisions: list[ReconciliationDecision] = []
+        scope_ids: list[str] = []
+        for entry in entries:
+            scope_ids.append(entry.shard_id)
+            payload = entry.shard_payload
+            parsed = [parse_charge_dict(item, entry.recipe_version) for item in payload.get("charges", [])]
+            policy = self._infer_window_policy(parsed, payload.get("window_start_ms"), payload.get("window_end_ms"))
+            normalized, _ = normalize_slot_batch(ingest_charge_batch(parsed, policy)[0], self._schema)
+            current_report = evaluate_charge_batch(normalized, current_rule)
+            current_map = {d.canonical_key: d for d in current_report.decisions}
+            frozen_map = {d.canonical_key: d for d in entry.frozen_decisions}
+
+            for key, current in current_map.items():
+                frozen = frozen_map.get(key)
+                if frozen is None:
+                    continue
+                changed = (
+                    frozen.verdict != current.verdict
+                    or abs(frozen.weight - current.weight) > 0.0
+                )
+                decisions.append(
+                    ReconciliationDecision(
+                        canonical_key=key,
+                        furnace_id=current.furnace_id,
+                        frozen_rule_revision=frozen.rule_revision or entry.rule_revision,
+                        current_rule_revision=current_rule.rule_revision,
+                        frozen_verdict=frozen.verdict,
+                        current_verdict=current.verdict,
+                        frozen_weight=frozen.weight,
+                        current_weight=current.weight,
+                        changed=changed,
+                        included=changed,
+                    )
+                )
+
+        newly_caught = sum(1 for d in decisions if d.included)
+        report = ReconciliationReport(
+            current_rule_revision=current_rule.rule_revision,
+            scope_shard_ids=tuple(scope_ids),
+            evaluated=len(decisions),
+            newly_caught=newly_caught,
+            unchanged=len(decisions) - newly_caught,
+            decisions=tuple(decisions),
+        )
+        return report.as_dict()
 
     def list_checkpoints(self, recipe_version: Optional[str] = None, limit: int = 50) -> list[dict[str, Any]]:
         """List persisted conversion checkpoints in descending revision order."""
@@ -208,4 +340,5 @@ class ChlorinatorPipeline:
         updated = merge_rule_patch(self._safety_rule, patch, next_revision=next_rev)
         self._repo.save_safety_rule(updated.rule_revision, updated.as_dict())
         self._safety_rule = updated
+        self._rule_cache[updated.rule_revision] = updated
         return updated.as_dict()

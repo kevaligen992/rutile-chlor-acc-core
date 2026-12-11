@@ -39,8 +39,8 @@ PYTHONPATH=src python3 -m rutile_chlor_acc serve --host 127.0.0.1 --port 8080 --
 | `reactor_fold` | 规范键排序 + 定点整数（`10^15`）累加器 + 锚点平移二阶矩归约，保障多炉分片任意合并顺序一致并消除大偏移（`1e9+delta`）相消 |
 | `sparger_watch` | 氯气分布板堵塞压差、热偶飞点与流化失稳分片降权/拦截，同时保留高品位天然金红石（$\text{TiO}_2 \ge 94.5\%$）合法高转化长尾工况 |
 | `yield_advance` | 版本锁定的 $\text{TiCl}_4$ 转化率加权正则回归微批梯度累积、换版自动重置旧梯度缓冲与溢出安全梯度范数限幅推进 |
-| `titania_repo` | SQLite WAL 事务持久化库，支持工艺版本表、转化检查点快照、幂等提交回执、乐观锁冲突检测及迟到釜次分片撤回重放 |
-| `conv_bench` | 批前/批后转化率残差对账、五态等价对拍验证器以及 `O(N)` 吞吐、P95 延迟与内存占用基准 |
+| `titania_repo` | SQLite WAL 事务持久化库，支持工艺版本表、转化检查点快照、幂等提交回执（负载指纹绑定，复用原请求号改料将被 409 拒绝）、乐观锁冲突检测、分片规则版本与逐釜判定冻结留痕，以及按冻结规则同口径撤回重放 |
+| `conv_bench` | 批前/批后转化率残差对账、五态等价对拍验证器、当前规则对历史分片的只读重判对账，以及 `O(N)` 吞吐、P95 延迟与内存占用基准 |
 
 详细架构设计与接口契约见 [docs/DESIGN.md](docs/DESIGN.md) 与 [docs/SPEC.md](docs/SPEC.md)。
 
@@ -52,8 +52,12 @@ PYTHONPATH=src python3 -m rutile_chlor_acc serve --host 127.0.0.1 --port 8080 --
 - `GET /routes`：列出全部可用业务路由清单
 - `POST /chlorinator/charges/align`：接入釜次进料批次，执行五步校验与批不变梯度推进并原子落盘检查点（支持 `idempotency_key` 与 `expected_revision`）
 - `GET /chlorinator/checkpoints`：按修订号倒序查询持久化转化率检查点与模型摘要
-- `POST /chlorinator/shards/retract`：撤回已提交的异常/迟到反应釜分片并自动重放后续有效分片
-- `POST /chlorinator/rules`：热更新氯气分布板压差、热偶跳变及天然金红石长尾边界参数
+- `POST /chlorinator/shards/retract`：撤回已提交的异常/迟到反应釜分片并按各分片冻结规则同口径重放后续有效分片，结果与"从未接收故障分片"一致
+- `POST /chlorinator/rules`：热更新氯气分布板压差、热偶跳变及天然金红石长尾边界参数（历史版本按 `rule_revision` 全量保留）
+- `GET /chlorinator/shards`：查询分片台账与提交时冻结的规则版本、逐釜判定留痕（旧账可查当时判定），支持 `?shard_id=` 与 `?recipe_version=`
+- `POST /chlorinator/reconcile`：用当前规则对历史分片做只读重判对账，仅输出新旧判定差异（`newly_caught`），不回写旧台账与检查点
+
+> 幂等语义：`idempotency_key` 与首次请求体的负载摘要绑定。同 key 同负载重放返回原回执；同 key 换负载（修正进料后复用原请求号）返回 `409 idempotency_conflict`，不会取得新的成功回执。
 
 配置文件位于 `config/reactor_rules.json` 与 `config/feedstock_bounds.json`。
 
